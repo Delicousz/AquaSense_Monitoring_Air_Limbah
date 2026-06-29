@@ -1,1 +1,735 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <time.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 
+const char* ssid     = "ASPIRE5 2140";
+const char* password = "9/N0154w";
+
+const char* firebaseUrl =
+  "https://aquasense-986f1-default-rtdb.asia-southeast1.firebasedatabase.app";
+
+#define TDS_PIN   34
+#define PH_PIN    32
+#define TEMP_PIN  14
+#define FLOW_PIN  27
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+#define OLED_SDA 21
+#define OLED_SCL 22
+#define OLED_RESET -1
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+bool oledOK = false;
+
+const long gmtOffset_sec = 7 * 3600;
+const int daylightOffset_sec = 0;
+
+const float PH_MIN = 6.0;
+const float PH_MAX = 9.0;
+const int TDS_MAX = 1000;
+const float SUHU_MAX = 38.0;
+const float DEBIT_MIN = 0.1;
+
+unsigned long previousMillis = 0;
+const unsigned long intervalKirim = 10000; 
+
+unsigned long previousAdjustmentMillis = 0;
+const unsigned long intervalAdjustment = 60000; 
+
+OneWire oneWire(TEMP_PIN);
+DallasTemperature sensors(&oneWire);
+
+volatile unsigned long pulseCount = 0;
+unsigned long oldFlowTime = 0;
+float flowRate = 0.0;
+
+float calibrationFactorFlow = 7.5;
+
+void IRAM_ATTR pulseCounter() {
+  pulseCount++;
+}
+
+float faktorKalibrasiTDS = 1.00;
+float koreksiPH = 0.00;
+
+float slopePH = -5.70;
+float offsetPH = 21.34;
+
+String twoDigit(int value) {
+  if (value < 10) {
+    return "0" + String(value);
+  }
+
+  return String(value);
+}
+
+void tampilOLED(float suhu, int tds, float ph, float debit, String status, bool wifiOK) {
+  if (!oledOK) {
+    return;
+  }
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.print("AquaSense");
+
+  display.setCursor(88, 0);
+  if (wifiOK) {
+    display.print("WiFi");
+  } else {
+    display.print("NoFi");
+  }
+
+  display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
+
+  display.setCursor(0, 15);
+  display.print("Suhu : ");
+  display.print(suhu, 1);
+  display.print(" C");
+
+  display.setCursor(0, 27);
+  display.print("pH   : ");
+  display.print(ph, 2);
+
+  display.setCursor(0, 39);
+  display.print("TDS  : ");
+  display.print(tds);
+  display.print(" ppm");
+
+  display.setCursor(0, 51);
+  display.print("Debit: ");
+  display.print(debit, 1);
+  display.print(" L/m");
+
+  display.setCursor(96, 51);
+  if (status == "Normal") {
+    display.print("OK");
+  } else {
+    display.print("WARN");
+  }
+
+  display.display();
+}
+
+void tampilOLEDStart(String pesan) {
+  if (!oledOK) {
+    return;
+  }
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.println("AquaSense");
+
+  display.setCursor(0, 18);
+  display.println(pesan);
+
+  display.display();
+}
+
+bool connectWiFi() {
+  Serial.println();
+  Serial.println("=== CONNECT WIFI ===");
+  Serial.print("Menghubungkan ke WiFi: ");
+  Serial.println(ssid);
+
+  tampilOLEDStart("Connect WiFi...");
+
+  WiFi.begin(ssid, password);
+
+  int retry = 0;
+  while (WiFi.status() != WL_CONNECTED && retry < 40) {
+    delay(500);
+    Serial.print(".");
+    retry++;
+  }
+
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("WiFi BERHASIL TERHUBUNG");
+    Serial.print("IP Address  : ");
+    Serial.println(WiFi.localIP());
+    Serial.print("Signal RSSI : ");
+    Serial.println(WiFi.RSSI());
+
+    tampilOLEDStart("WiFi Connected");
+    delay(800);
+
+    return true;
+  } else {
+    Serial.println("WiFi GAGAL TERHUBUNG");
+    Serial.print("Status WiFi : ");
+    Serial.println(WiFi.status());
+
+    tampilOLEDStart("WiFi Failed");
+    delay(800);
+
+    return false;
+  }
+}
+
+void setupNTP() {
+  Serial.println("Sinkronisasi waktu NTP...");
+  tampilOLEDStart("Sync Time...");
+
+  configTime(gmtOffset_sec, daylightOffset_sec,
+             "pool.ntp.org",
+             "time.google.com",
+             "time.nist.gov");
+
+  struct tm timeinfo;
+
+  int retry = 0;
+  while (!getLocalTime(&timeinfo) && retry < 15) {
+    Serial.print(".");
+    delay(1000);
+    retry++;
+  }
+
+  Serial.println();
+
+  if (retry < 15) {
+    Serial.println("NTP BERHASIL");
+    Serial.print("Waktu sekarang: ");
+    Serial.println(&timeinfo, "%Y-%m-%d %H:%M:%S");
+
+    tampilOLEDStart("Time OK");
+    delay(800);
+  } else {
+    Serial.println("NTP GAGAL, data tetap dikirim dengan timestamp fallback.");
+    tampilOLEDStart("Time Failed");
+    delay(800);
+  }
+}
+
+bool getTimeNow(
+  String &tahun,
+  String &bulan,
+  String &tanggal,
+  String &jam,
+  String &menit,
+  String &detik,
+  String &timestamp,
+  String &menitGroup
+) {
+  struct tm timeinfo;
+
+  if (!getLocalTime(&timeinfo)) {
+    return false;
+  }
+
+  tahun   = String(timeinfo.tm_year + 1900);
+  bulan   = twoDigit(timeinfo.tm_mon + 1);
+  tanggal = twoDigit(timeinfo.tm_mday);
+  jam     = twoDigit(timeinfo.tm_hour);
+  menit   = twoDigit(timeinfo.tm_min);
+  detik   = twoDigit(timeinfo.tm_sec);
+
+  timestamp = tahun + "-" + bulan + "-" + tanggal + " " + jam + ":" + menit + ":" + detik;
+
+  int groupMenit = (timeinfo.tm_min / 5) * 5;
+  menitGroup = "menit_" + twoDigit(groupMenit);
+
+  return true;
+}
+
+bool bacaFloatFirebase(String path, float &nilai) {
+  if (WiFi.status() != WL_CONNECTED) {
+    return false;
+  }
+
+  HTTPClient http;
+  String url = String(firebaseUrl) + path;
+
+  http.begin(url);
+  http.setTimeout(10000);
+
+  int responseCode = http.GET();
+
+  if (responseCode == 200) {
+    String payload = http.getString();
+    payload.trim();
+
+    http.end();
+
+    if (payload == "null" || payload.length() == 0) {
+      return false;
+    }
+
+    nilai = payload.toFloat();
+    return true;
+  }
+
+  http.end();
+  return false;
+}
+
+void ambilAdjustmentDariFirebase() {
+  float nilaiPHOffset = 0.0;
+  float nilaiTDSFactor = 0.0;
+
+  bool phOK = bacaFloatFirebase("/adjustment/ph_offset.json", nilaiPHOffset);
+  bool tdsOK = bacaFloatFirebase("/adjustment/tds_factor.json", nilaiTDSFactor);
+
+  Serial.println();
+  Serial.println("=== DATA ADJUSTMENT FIREBASE ===");
+
+  if (phOK) {
+    Serial.print("Firebase ph_offset  : ");
+    Serial.println(nilaiPHOffset, 3);
+
+    if (nilaiPHOffset != 0.0) {
+      koreksiPH = nilaiPHOffset;
+      Serial.println("pH offset dipakai dari Firebase");
+    } else {
+      Serial.println("pH offset Firebase 0.0, pakai lokal/sebelumnya");
+    }
+  } else {
+    Serial.println("ph_offset gagal dibaca, pakai lokal/sebelumnya");
+  }
+
+  if (tdsOK) {
+    Serial.print("Firebase tds_factor : ");
+    Serial.println(nilaiTDSFactor, 3);
+
+    if (nilaiTDSFactor > 0.0) {
+      faktorKalibrasiTDS = nilaiTDSFactor;
+      Serial.println("TDS factor dipakai dari Firebase");
+    } else {
+      Serial.println("TDS factor Firebase 0.0, pakai lokal/sebelumnya");
+    }
+  } else {
+    Serial.println("tds_factor gagal dibaca, pakai lokal/sebelumnya");
+  }
+
+  Serial.print("Koreksi pH aktif    : ");
+  Serial.println(koreksiPH, 3);
+
+  Serial.print("Faktor TDS aktif    : ");
+  Serial.println(faktorKalibrasiTDS, 3);
+
+  Serial.println("================================");
+  Serial.println();
+}
+
+float bacaADCVoltage(int pin, float &adcRata) {
+  const int jumlahSampling = 30;
+  int dataADC[jumlahSampling];
+
+  for (int i = 0; i < jumlahSampling; i++) {
+    dataADC[i] = analogRead(pin);
+    delay(10);
+  }
+
+  for (int i = 0; i < jumlahSampling - 1; i++) {
+    for (int j = i + 1; j < jumlahSampling; j++) {
+      if (dataADC[i] > dataADC[j]) {
+        int temp = dataADC[i];
+        dataADC[i] = dataADC[j];
+        dataADC[j] = temp;
+      }
+    }
+  }
+
+  long totalADC = 0;
+  int jumlahDipakai = 0;
+
+  for (int i = 5; i < jumlahSampling - 5; i++) {
+    totalADC += dataADC[i];
+    jumlahDipakai++;
+  }
+
+  adcRata = totalADC / (float)jumlahDipakai;
+
+  float voltage = adcRata * (3.3 / 4095.0);
+
+  return voltage;
+}
+
+float bacaSuhu() {
+  sensors.requestTemperatures();
+
+  float suhuC = sensors.getTempCByIndex(0);
+
+  if (suhuC == DEVICE_DISCONNECTED_C) {
+    return -127.0;
+  }
+
+  return suhuC;
+}
+
+float bacaTDSManual(float suhuAir, float &voltTDS, float &adcTDS) {
+  voltTDS = bacaADCVoltage(TDS_PIN, adcTDS);
+
+  float suhuUntukTDS = suhuAir;
+  if (suhuUntukTDS == -127.0) {
+    suhuUntukTDS = 25.0;
+  }
+
+  float compensationCoefficient = 1.0 + 0.02 * (suhuUntukTDS - 25.0);
+  float compensationVoltage = voltTDS / compensationCoefficient;
+
+  float tdsValue =
+    (133.42 * compensationVoltage * compensationVoltage * compensationVoltage
+    - 255.86 * compensationVoltage * compensationVoltage
+    + 857.39 * compensationVoltage) * 0.5;
+
+  tdsValue = tdsValue * faktorKalibrasiTDS;
+
+  if (tdsValue < 0) {
+    tdsValue = 0;
+  }
+
+  return tdsValue;
+}
+
+float bacaPH(float &voltPH, float &adcPH) {
+  voltPH = bacaADCVoltage(PH_PIN, adcPH);
+
+  float phValue = (slopePH * voltPH) + offsetPH + koreksiPH;
+
+  if (phValue < 0) {
+    phValue = 0;
+  }
+
+  if (phValue > 14) {
+    phValue = 14;
+  }
+
+  return phValue;
+}
+
+float filterPH(float phBaru) {
+  static float phSebelumnya = 7.0;
+  static bool pertamaKali = true;
+
+  if (pertamaKali) {
+    phSebelumnya = phBaru;
+    pertamaKali = false;
+    return phBaru;
+  }
+
+  if (abs(phBaru - phSebelumnya) > 1.5) {
+    return phSebelumnya;
+  }
+
+  phSebelumnya = phBaru;
+  return phBaru;
+}
+
+float bacaDebit() {
+  detachInterrupt(digitalPinToInterrupt(FLOW_PIN));
+
+  unsigned long currentTime = millis();
+  float elapsedTime = (currentTime - oldFlowTime) / 1000.0;
+
+  if (elapsedTime <= 0) {
+    elapsedTime = 1.0;
+  }
+
+  float pulsePerSecond = pulseCount / elapsedTime;
+  flowRate = pulsePerSecond / calibrationFactorFlow;
+
+  pulseCount = 0;
+  oldFlowTime = currentTime;
+
+  attachInterrupt(digitalPinToInterrupt(FLOW_PIN), pulseCounter, FALLING);
+
+  return flowRate;
+}
+
+String cekStatus(float ph, int tds, float suhu, float debit) {
+  if (ph < PH_MIN || ph > PH_MAX) {
+    return "Tidak Normal";
+  }
+
+  if (tds > TDS_MAX) {
+    return "Tidak Normal";
+  }
+
+  if (suhu > SUHU_MAX) {
+    return "Tidak Normal";
+  }
+
+  if (debit < DEBIT_MIN) {
+    return "Tidak Normal";
+  }
+
+  return "Normal";
+}
+
+int sendToFirebase(String path, String json) {
+  HTTPClient http;
+
+  String url = String(firebaseUrl) + path;
+
+  Serial.println();
+  Serial.println("=== FIREBASE SEND ===");
+  Serial.print("URL  : ");
+  Serial.println(url);
+  Serial.print("JSON : ");
+  Serial.println(json);
+
+  http.begin(url);
+  http.addHeader("Content-Type", "application/json");
+  http.setTimeout(10000);
+
+  int responseCode = http.PUT(json);
+
+  Serial.print("Response : ");
+  Serial.println(responseCode);
+
+  if (responseCode > 0) {
+    String response = http.getString();
+    Serial.print("Reply    : ");
+    Serial.println(response);
+  } else {
+    Serial.print("HTTP Error: ");
+    Serial.println(http.errorToString(responseCode));
+  }
+
+  http.end();
+
+  return responseCode;
+}
+
+bool sendWithRetry(String path, String json) {
+  int responseCode = -1;
+
+  for (int i = 1; i <= 2; i++) {
+    Serial.print("Percobaan kirim ke-");
+    Serial.println(i);
+
+    responseCode = sendToFirebase(path, json);
+
+    if (responseCode == 200 || responseCode == 204) {
+      Serial.println("Kirim berhasil");
+      return true;
+    }
+
+    Serial.println("Kirim gagal, mencoba ulang...");
+    delay(1000);
+  }
+
+  Serial.println("Kirim gagal setelah retry");
+  return false;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  Serial.println();
+  Serial.println("=== AQUASENSE ESP32 FIREBASE OLED START ===");
+
+  // OLED
+  Wire.begin(OLED_SDA, OLED_SCL);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED tidak terdeteksi");
+    oledOK = false;
+  } else {
+    Serial.println("OLED berhasil terdeteksi");
+    oledOK = true;
+
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+
+    display.setCursor(0, 0);
+    display.println("AquaSense");
+
+    display.setCursor(0, 18);
+    display.println("Starting...");
+
+    display.display();
+    delay(1000);
+  }
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(TDS_PIN, ADC_11db);
+  analogSetPinAttenuation(PH_PIN, ADC_11db);
+
+  sensors.begin();
+
+  int jumlahSensorSuhu = sensors.getDeviceCount();
+  Serial.print("Jumlah DS18B20 terdeteksi: ");
+  Serial.println(jumlahSensorSuhu);
+
+  pinMode(FLOW_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(FLOW_PIN), pulseCounter, FALLING);
+  oldFlowTime = millis();
+
+  bool wifiOK = connectWiFi();
+
+  if (wifiOK) {
+    setupNTP();
+
+    ambilAdjustmentDariFirebase();
+  }
+
+  Serial.println();
+  Serial.println("PIN SENSOR:");
+  Serial.println("TDS      -> GPIO34");
+  Serial.println("pH       -> GPIO32");
+  Serial.println("DS18B20  -> GPIO14");
+  Serial.println("YF-S201  -> GPIO27");
+  Serial.println("OLED SDA -> GPIO21");
+  Serial.println("OLED SCL -> GPIO22");
+  Serial.println();
+
+  Serial.println("ADJUSTMENT DEFAULT LOKAL:");
+  Serial.print("koreksiPH lokal    : ");
+  Serial.println(koreksiPH, 3);
+  Serial.print("faktorTDS lokal    : ");
+  Serial.println(faktorKalibrasiTDS, 3);
+
+  tampilOLEDStart("System Ready");
+  delay(1000);
+}
+
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi terputus, mencoba reconnect...");
+    connectWiFi();
+    setupNTP();
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    if (millis() - previousAdjustmentMillis >= intervalAdjustment) {
+      previousAdjustmentMillis = millis();
+      ambilAdjustmentDariFirebase();
+    }
+  }
+
+  unsigned long currentMillis = millis();
+
+  if (currentMillis - previousMillis >= intervalKirim) {
+    previousMillis = currentMillis;
+
+    if (WiFi.status() == WL_CONNECTED) {
+      String tahun, bulan, tanggal, jam, menit, detik, timestamp, menitGroup;
+      bool waktuOK = getTimeNow(tahun, bulan, tanggal, jam, menit, detik, timestamp, menitGroup);
+
+      if (!waktuOK) {
+        Serial.println("NTP belum tersedia, pakai timestamp fallback.");
+        timestamp = "NTP gagal - uptime " + String(millis() / 1000) + " detik";
+      }
+
+      float suhuAir = bacaSuhu();
+
+      float voltTDS = 0.0;
+      float adcTDS = 0.0;
+      float tdsValue = bacaTDSManual(suhuAir, voltTDS, adcTDS);
+
+      float voltPH = 0.0;
+      float adcPH = 0.0;
+      float phValue = bacaPH(voltPH, adcPH);
+
+      phValue = filterPH(phValue);
+
+      float debitValue = bacaDebit();
+
+      float ph = phValue;
+      int tds = (int)tdsValue;
+      float suhu = suhuAir;
+      float debit = debitValue;
+
+      if (suhu == -127.0) {
+        suhu = 0.0;
+      }
+
+      String status = cekStatus(ph, tds, suhu, debit);
+
+      bool wifiStatus = (WiFi.status() == WL_CONNECTED);
+
+      tampilOLED(suhu, tds, ph, debit, status, wifiStatus);
+
+      String json =
+        "{"
+        "\"ph\":" + String(ph, 2) + ","
+        "\"tds\":" + String(tds) + ","
+        "\"suhu\":" + String(suhu, 1) + ","
+        "\"debit\":" + String(debit, 1) + ","
+        "\"status\":\"" + status + "\","
+        "\"timestamp\":\"" + timestamp + "\""
+        "}";
+
+      bool realtimeOK = sendWithRetry("/sensor.json", json);
+
+      String logPath;
+
+      if (waktuOK) {
+        logPath =
+          "/sensor_logdata/" +
+          tahun + "/" +
+          bulan + "/" +
+          tanggal + "/" +
+          jam + "/" +
+          menitGroup + "/" +
+          menit + "/" +
+          detik + ".json";
+      } else {
+        logPath =
+          "/sensor_logdata/offline/" +
+          String(millis() / 1000) + ".json";
+      }
+
+      bool logOK = sendWithRetry(logPath, json);
+
+      Serial.println();
+      Serial.println("========== DATA SENSOR ==========");
+
+      Serial.print("Suhu Air          : ");
+      Serial.print(suhu, 1);
+      Serial.println(" °C");
+
+      Serial.print("TDS               : ");
+      Serial.print(tds);
+      Serial.println(" ppm");
+
+      Serial.print("pH                : ");
+      Serial.print(ph, 2);
+      Serial.println(" pH");
+
+      Serial.print("Debit Air         : ");
+      Serial.print(debit, 1);
+      Serial.println(" L/min");
+
+      Serial.print("Status            : ");
+      Serial.println(status);
+
+      Serial.print("Waktu             : ");
+      Serial.println(timestamp);
+
+      Serial.print("Realtime          : ");
+      if (realtimeOK) {
+        Serial.println("Berhasil");
+      } else {
+        Serial.println("Gagal");
+      }
+
+      Serial.print("Log Data          : ");
+      if (logOK) {
+        Serial.println("Berhasil");
+      } else {
+        Serial.println("Gagal");
+      }
+
+      Serial.println("=================================");
+      Serial.println();
+    }
+  }
+}
